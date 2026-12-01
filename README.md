@@ -16,6 +16,7 @@
 - 识别后先通过 `voiceinteraction` Binder 调 `showSessionForActiveService`，由系统直接显示 Eta 助理会话（与长按电源键一致）；失败时回退向 `io.github.mangi.eta/io.github.mangi.eta.agent.voice.EtaVoiceAssistActivity` 发送 `ACTION_ASSIST`。
 - **唤醒后震动反馈**：会话成功显示或 Activity 启动成功后短震一次，可在设置页关闭。
 - **隐藏桌面图标**：设置页可隐藏/恢复桌面图标，隐藏后双击与模块功能不受影响。
+- **全屏/沉浸式不再误触发**：手势条被系统隐藏时（`DisplayPolicy` 中的导航条窗口不可见），双击手势条位置也不会唤出 Eta；手势条重新可见后自动恢复。
 - 设置页开关实时生效（RemotePreferences），无需重启；日志标签 `[EtaGesture]`。
 
 ## 为什么在 system_server 里做
@@ -100,7 +101,10 @@ adb logcat -s "[EtaGesture]"
 ```text
 模块载入 process=system
 已挂钩 InputEventReceiver.dispatchInputEvent
+已挂钩 DisplayPolicy 构造器（全屏手势条隐藏判定）
 手势条输入监听已生效          （第一次在底部横条上触摸后）
+手势条当前隐藏，忽略双击      （进入全屏/沉浸式时）
+手势条当前可见                （退出全屏后）
 手势条双击，唤出 Eta 助手浮窗
 已通过助理会话唤出 Eta        （无此条时看下一行）
 已启动 Eta ASSIST 桥接 Activity
@@ -112,6 +116,7 @@ adb logcat -s "[EtaGesture]"
 - 有触发日志但没有界面：把 Eta 设为默认数字助理（首选会话路径），或确认 Eta 已安装且悬浮窗权限可用（回退路径）。
 - 单击就触发/触发两次：本模块已按事件时间去重并做 500ms 触发冷却；若仍复现，请附日志。
 - 三键导航下不生效：双击判定只在手势导航模式启用。
+- 全屏下仍触发：日志里没有「已挂钩 DisplayPolicy 构造器」说明该 ROM 的 DisplayPolicy 结构不同，请附日志；正常模式被误判为隐藏时同样看这两行状态日志。
 
 ## 构建
 

@@ -15,6 +15,8 @@ import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.WindowMetrics;
 
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.WeakHashMap;
 
@@ -63,6 +65,41 @@ public final class GestureBarHook {
                     return chain.proceed();
                 });
         log(module, "已挂钩 InputEventReceiver.dispatchInputEvent", null);
+
+        installDisplayPolicyProbe(module, classLoader);
+    }
+
+    /**
+     * 捕获 DisplayPolicy，用于判断导航条窗口是否真的可见。
+     *
+     * 全屏/沉浸式下导航条会被系统隐藏，但输入监视器仍然收到底部触摸；只看坐标会在
+     * 手势条已隐藏时误触发。DisplayPolicy 的 mNavigationBar 就是导航条窗口本身，
+     * 它的可见性比 WindowInsets 更直接。
+     */
+    private static void installDisplayPolicyProbe(XposedModule module, ClassLoader classLoader) {
+        try {
+            Class<?> type = Class.forName("com.android.server.wm.DisplayPolicy", false, classLoader);
+            int index = 0;
+            for (Constructor<?> constructor : type.getDeclaredConstructors()) {
+                try {
+                    constructor.setAccessible(true);
+                    int id = index++;
+                    module.hook(constructor)
+                            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .setId("eta.display-policy-" + id)
+                            .intercept(chain -> {
+                                Object result = chain.proceed();
+                                Monitor.captureDisplayPolicy(chain.getThisObject());
+                                return result;
+                            });
+                } catch (Throwable ignored) {
+                    // 单个构造器不可 Hook 时继续尝试其它构造器。
+                }
+            }
+            log(module, "已挂钩 DisplayPolicy 构造器（全屏手势条隐藏判定）", null);
+        } catch (Throwable t) {
+            log(module, "DisplayPolicy 探测不可用，改用 WindowInsets 判定", t);
+        }
     }
 
     private static void log(XposedModule module, String message, Throwable throwable) {
@@ -97,6 +134,10 @@ public final class GestureBarHook {
         private static long lastTriggerUptime;
         private static boolean loggedFirstTouch;
         private static boolean loggedMissingContext;
+        private static volatile Object displayPolicy;
+        private static volatile Field immersiveModeField;
+        private static volatile Field navigationBarField;
+        private static Boolean lastBarHidden;
 
         private Monitor() {
         }
@@ -105,6 +146,12 @@ public final class GestureBarHook {
             synchronized (LOCK) {
                 module = xposedModule;
                 preferences = remotePreferences;
+            }
+        }
+
+        static void captureDisplayPolicy(Object policy) {
+            if (policy != null) {
+                displayPolicy = policy;
             }
         }
 
@@ -144,6 +191,18 @@ public final class GestureBarHook {
                 }
                 if (!isGestureNavigation(current) || isKeyguardLocked(current)) {
                     return;
+                }
+                Boolean barHidden = systemBarHidden(current);
+                if (barHidden != null) {
+                    if (!barHidden.equals(lastBarHidden)) {
+                        lastBarHidden = barHidden;
+                        log(module, barHidden
+                                ? "手势条当前隐藏，忽略双击"
+                                : "手势条当前可见", null);
+                    }
+                    if (barHidden) {
+                        return;
+                    }
                 }
                 if (!loggedFirstTouch) {
                     loggedFirstTouch = true;
@@ -221,6 +280,45 @@ public final class GestureBarHook {
             }
             gestureNavigation = result;
             return result;
+        }
+
+        /**
+         * 手势条是否被系统隐藏（全屏/沉浸式）。
+         *
+         * 返回 null 表示无法判断（此时保持原行为，避免误伤正常模式）。
+         * 优先看 DisplayPolicy 里导航条窗口的可见性：手势条隐藏后触摸监视器仍能收到点击，
+         * 只看坐标会误触发；导航条窗口不可见时直接跳过。窗口对象缺失时退回沉浸式标志。
+         * 不使用 WindowInsets 兜底：system 上下文的 insets 在部分 ROM 上不反映可见性，
+         * 可能导致正常模式被误判为隐藏。
+         */
+        private static Boolean systemBarHidden(Context current) {
+            Object policy = displayPolicy;
+            if (policy == null) {
+                return null;
+            }
+            try {
+                Field navField = navigationBarField;
+                if (navField == null) {
+                    navField = policy.getClass().getDeclaredField("mNavigationBar");
+                    navField.setAccessible(true);
+                    navigationBarField = navField;
+                }
+                Object navBar = navField.get(policy);
+                if (navBar != null) {
+                    Method visible = navBar.getClass().getDeclaredMethod("isVisible");
+                    visible.setAccessible(true);
+                    return !((Boolean) visible.invoke(navBar));
+                }
+                Field immersive = immersiveModeField;
+                if (immersive == null) {
+                    immersive = policy.getClass().getDeclaredField("mIsImmersiveMode");
+                    immersive.setAccessible(true);
+                    immersiveModeField = immersive;
+                }
+                return immersive.getBoolean(policy);
+            } catch (Throwable ignored) {
+                return null;
+            }
         }
 
         private static boolean isKeyguardLocked(Context current) {
