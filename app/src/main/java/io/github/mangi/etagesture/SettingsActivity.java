@@ -8,6 +8,7 @@ import android.content.pm.PackageManager;
 import android.graphics.Typeface;
 import android.os.Bundle;
 import android.view.ViewGroup;
+import android.widget.CompoundButton;
 import android.widget.LinearLayout;
 import android.widget.Switch;
 import android.widget.TextView;
@@ -117,12 +118,13 @@ public final class SettingsActivity extends Activity implements App.ServiceListe
         return root;
     }
 
-    private Switch addSwitch(LinearLayout root, int textRes, CompoundButtonListener listener) {
+    private Switch addSwitch(LinearLayout root, int textRes,
+                             CompoundButton.OnCheckedChangeListener listener) {
         Switch item = new Switch(this);
         item.setText(textRes);
         item.setTextSize(16);
         item.setPadding(0, dp(12), 0, dp(12));
-        item.setOnCheckedChangeListener(listener::onCheckedChanged);
+        item.setOnCheckedChangeListener(listener);
         root.addView(item, matchWidth());
         return item;
     }
@@ -237,9 +239,5 @@ public final class SettingsActivity extends Activity implements App.ServiceListe
 
     private int dp(int value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
-    }
-
-    private interface CompoundButtonListener {
-        void onCheckedChanged(android.widget.CompoundButton buttonView, boolean isChecked);
     }
 }

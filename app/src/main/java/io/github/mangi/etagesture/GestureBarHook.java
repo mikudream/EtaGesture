@@ -32,6 +32,12 @@ import io.github.libxposed.api.XposedModule;
  * SPY 监视器。这里只挂钩框架的 `InputEventReceiver.dispatchInputEvent`，旁路观察
  * system_server 自己那几个常驻监视器的输入，不创建监听、不消费事件。
  *
+ * 性能约束：`dispatchInputEvent` 是全系统最热的输入路径，回调里只允许做常量级工作。
+ * 因此：
+ * - 先用 volatile 缓存的手势条上边界做无锁过滤，绝大多数触摸（屏幕中部）直接返回；
+ * - 只有按下事件与手势条区域内的触摸才进入同步块，避免滚动时每帧抢锁；
+ * - 反射方法、KeyguardManager、窗口几何全部缓存，热路径不查方法、不构造对象。
+ *
  * 同一物理触摸会同时投递给多个 receiver，而桌面的手势识别可能只向其中一个流发送 CANCEL。
  * 因此每个 receiver 维护独立的手势状态，任一干净事件流识别出双击即可；触发后做短时冷却，
  * 避免多个流重复唤起。
@@ -167,18 +173,31 @@ public final class GestureBarHook {
 
         private static XposedModule module;
         private static SharedPreferences preferences;
-        private static Context context;
+
+        /** 热路径只读缓存：System 上下文与按键锁服务。 */
+        private static volatile Context context;
+        private static volatile Object keyguardManager;
+        private static volatile Method keyguardLockedMethod;
+
+        /** 手势条上边界（像素）；无锁快路径直接读它，非正数表示尚未测量。 */
+        private static volatile float barTop = Float.NaN;
+
         private static Geometry geometry;
         private static Boolean gestureNavigation;
         private static final WeakHashMap<Object, StreamState> streams = new WeakHashMap<>();
         private static long lastTriggerUptime;
         private static boolean loggedFirstTouch;
         private static boolean loggedMissingContext;
+
+        /** 导航条可见性判定所需的反射句柄，首次使用时解析并缓存。 */
         private static volatile Object displayPolicy;
         private static volatile Object defaultDisplayContent;
         private static volatile Field immersiveModeField;
         private static volatile Field navigationBarField;
         private static volatile Field displayContentPolicyField;
+        private static volatile Method navigationBarVisibleMethod;
+        private static volatile Method displayIdGetter;
+        private static volatile Field displayIdField;
         private static Boolean lastBarHidden;
         private static boolean loggedPolicyMissing;
         private static boolean loggedProbeFailure;
@@ -211,23 +230,40 @@ public final class GestureBarHook {
             return changed;
         }
 
+        /** 解析 DisplayContent 的显示 ID；只在构造 DisplayPolicy/DisplayContent 时调用。 */
         static int displayIdOf(Object displayContent) {
             if (displayContent == null) {
                 return -1;
             }
+            Method getter = displayIdGetter;
+            if (getter != null && getter.getDeclaringClass().isInstance(displayContent)) {
+                try {
+                    Object value = getter.invoke(displayContent);
+                    if (value instanceof Integer) {
+                        return (Integer) value;
+                    }
+                } catch (Throwable ignored) {
+                    // 退回字段读取。
+                }
+            }
             try {
-                Method getter = displayContent.getClass().getMethod("getDisplayId");
-                getter.setAccessible(true);
-                Object value = getter.invoke(displayContent);
+                Method resolved = displayContent.getClass().getMethod("getDisplayId");
+                resolved.setAccessible(true);
+                Object value = resolved.invoke(displayContent);
                 if (value instanceof Integer) {
+                    displayIdGetter = resolved;
                     return (Integer) value;
                 }
             } catch (Throwable ignored) {
                 // 继续尝试字段。
             }
             try {
-                Field field = displayContent.getClass().getDeclaredField("mDisplayId");
-                field.setAccessible(true);
+                Field field = displayIdField;
+                if (field == null || !field.getDeclaringClass().isInstance(displayContent)) {
+                    field = displayContent.getClass().getDeclaredField("mDisplayId");
+                    field.setAccessible(true);
+                    displayIdField = field;
+                }
                 Object value = field.get(displayContent);
                 if (value instanceof Integer) {
                     return (Integer) value;
@@ -242,16 +278,21 @@ public final class GestureBarHook {
             if (!event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)) {
                 return;
             }
-            int action = event.getActionMasked();
-            if (action != MotionEvent.ACTION_DOWN && action != MotionEvent.ACTION_MOVE
-                    && action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL
-                    && action != MotionEvent.ACTION_POINTER_DOWN
-                    && action != MotionEvent.ACTION_POINTER_UP) {
+            final int action = event.getActionMasked();
+            if (!isTrackedAction(action)) {
                 return;
             }
 
+            // 无锁快路径：屏幕中部的滑动/抬起与手势条无关，直接丢弃。
+            // 只有按下事件一定会进入慢路径，因此旋转、分屏等几何变化会在下一次按下时刷新。
+            if (action != MotionEvent.ACTION_DOWN) {
+                final float top = barTop;
+                if (top > 0f && event.getRawY() < top) {
+                    return;
+                }
+            }
+
             synchronized (LOCK) {
-                // 输入事件是全系统最热的路径：先用手势条几何做一次廉价过滤，非底部触摸直接返回。
                 Context current = context;
                 if (current == null) {
                     current = resolveContext();
@@ -265,7 +306,10 @@ public final class GestureBarHook {
                     context = current;
                 }
                 Geometry area = gestureBarArea(current);
-                if (area == null || event.getRawY() < area.top) {
+                if (area == null) {
+                    return;
+                }
+                if (event.getRawY() < area.top) {
                     return;
                 }
                 if (preferences != null
@@ -275,7 +319,7 @@ public final class GestureBarHook {
                 if (!isGestureNavigation(current) || isKeyguardLocked(current)) {
                     return;
                 }
-                Boolean barHidden = systemBarHidden(current);
+                Boolean barHidden = systemBarHidden();
                 if (barHidden != null) {
                     if (!barHidden.equals(lastBarHidden)) {
                         lastBarHidden = barHidden;
@@ -315,11 +359,20 @@ public final class GestureBarHook {
                 }
                 lastTriggerUptime = now;
                 log(module, "手势条双击，唤出 Eta 助手浮窗", null);
-                Context launchContext = current;
                 boolean vibrate = preferences == null
                         || preferences.getBoolean(Constants.KEY_VIBRATE, true);
+                final Context launchContext = current;
                 MAIN.post(() -> EtaWake.launch(launchContext, module, vibrate));
             }
+        }
+
+        private static boolean isTrackedAction(int action) {
+            return action == MotionEvent.ACTION_DOWN
+                    || action == MotionEvent.ACTION_MOVE
+                    || action == MotionEvent.ACTION_UP
+                    || action == MotionEvent.ACTION_CANCEL
+                    || action == MotionEvent.ACTION_POINTER_DOWN
+                    || action == MotionEvent.ACTION_POINTER_UP;
         }
 
         private static Context resolveContext() {
@@ -374,7 +427,7 @@ public final class GestureBarHook {
          * 不使用 WindowInsets 兜底：system 上下文的 insets 在部分 ROM 上不反映可见性，
          * 可能导致正常模式被误判为隐藏。
          */
-        private static Boolean systemBarHidden(Context current) {
+        private static Boolean systemBarHidden() {
             Object policy = resolveDisplayPolicy();
             if (policy == null) {
                 if (!loggedPolicyMissing) {
@@ -385,19 +438,23 @@ public final class GestureBarHook {
             }
             try {
                 Field navField = navigationBarField;
-                if (navField == null) {
+                if (navField == null || !navField.getDeclaringClass().isInstance(policy)) {
                     navField = policy.getClass().getDeclaredField("mNavigationBar");
                     navField.setAccessible(true);
                     navigationBarField = navField;
                 }
                 Object navBar = navField.get(policy);
                 if (navBar != null) {
-                    Method visible = navBar.getClass().getDeclaredMethod("isVisible");
-                    visible.setAccessible(true);
+                    Method visible = navigationBarVisibleMethod;
+                    if (visible == null || !visible.getDeclaringClass().isInstance(navBar)) {
+                        visible = navBar.getClass().getDeclaredMethod("isVisible");
+                        visible.setAccessible(true);
+                        navigationBarVisibleMethod = visible;
+                    }
                     return !((Boolean) visible.invoke(navBar));
                 }
                 Field immersive = immersiveModeField;
-                if (immersive == null) {
+                if (immersive == null || !immersive.getDeclaringClass().isInstance(policy)) {
                     immersive = policy.getClass().getDeclaredField("mIsImmersiveMode");
                     immersive.setAccessible(true);
                     immersiveModeField = immersive;
@@ -418,7 +475,7 @@ public final class GestureBarHook {
             if (content != null) {
                 try {
                     Field field = displayContentPolicyField;
-                    if (field == null) {
+                    if (field == null || !field.getDeclaringClass().isInstance(content)) {
                         field = content.getClass().getDeclaredField("mDisplayPolicy");
                         field.setAccessible(true);
                         displayContentPolicyField = field;
@@ -436,12 +493,21 @@ public final class GestureBarHook {
 
         private static boolean isKeyguardLocked(Context current) {
             try {
-                Object keyguard = current.getSystemService(Context.KEYGUARD_SERVICE);
-                if (keyguard == null) {
-                    return false;
+                Object manager = keyguardManager;
+                if (manager == null) {
+                    manager = current.getSystemService(Context.KEYGUARD_SERVICE);
+                    if (manager == null) {
+                        return false;
+                    }
+                    keyguardManager = manager;
                 }
-                Method locked = keyguard.getClass().getMethod("isKeyguardLocked");
-                return Boolean.TRUE.equals(locked.invoke(keyguard));
+                Method method = keyguardLockedMethod;
+                if (method == null) {
+                    method = manager.getClass().getMethod("isKeyguardLocked");
+                    method.setAccessible(true);
+                    keyguardLockedMethod = method;
+                }
+                return Boolean.TRUE.equals(method.invoke(manager));
             } catch (Throwable t) {
                 return false;
             }
@@ -473,6 +539,8 @@ public final class GestureBarHook {
             }
             Geometry result = new Geometry(height, height - bottom);
             geometry = result;
+            // 供无锁快路径读取；旋转或分屏后高度变化，这里会重新测量。
+            barTop = result.top;
             return result;
         }
 
@@ -495,48 +563,21 @@ public final class GestureBarHook {
             }
         }
 
-        /** 单个接收通道的去重水位线与双击识别器。 */
+        /** 单个接收通道的去重状态与双击识别器。 */
         private static final class StreamState {
-            private static final int RECENT_EVENTS = 12;
-
             final DoubleTapDetector detector;
-            private long lastEventTime = Long.MIN_VALUE;
-            private final long[] recentTimes = new long[RECENT_EVENTS];
-            private final int[] recentActions = new int[RECENT_EVENTS];
-            private final int[] recentXBits = new int[RECENT_EVENTS];
-            private final int[] recentYBits = new int[RECENT_EVENTS];
-            private int recentIndex;
-            private int recentCount;
+            private final EventDeduplicator deduplicator = new EventDeduplicator();
 
             StreamState(DoubleTapDetector detector) {
                 this.detector = detector;
-                java.util.Arrays.fill(recentTimes, Long.MIN_VALUE);
             }
 
             boolean isDuplicate(MotionEvent event) {
-                long time = event.getEventTime();
-                int action = event.getActionMasked();
-                int xBits = Float.floatToRawIntBits(event.getRawX());
-                int yBits = Float.floatToRawIntBits(event.getRawY());
-                if (time < lastEventTime) {
-                    return true;
-                }
-                for (int i = 0; i < recentCount; i++) {
-                    if (recentTimes[i] == time && recentActions[i] == action
-                            && recentXBits[i] == xBits && recentYBits[i] == yBits) {
-                        return true;
-                    }
-                }
-                recentTimes[recentIndex] = time;
-                recentActions[recentIndex] = action;
-                recentXBits[recentIndex] = xBits;
-                recentYBits[recentIndex] = yBits;
-                recentIndex = (recentIndex + 1) % RECENT_EVENTS;
-                if (recentCount < RECENT_EVENTS) {
-                    recentCount++;
-                }
-                lastEventTime = time;
-                return false;
+                return deduplicator.isDuplicate(
+                        event.getEventTime(),
+                        event.getActionMasked(),
+                        event.getRawX(),
+                        event.getRawY());
             }
         }
     }

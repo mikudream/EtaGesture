@@ -40,6 +40,23 @@ touchable region 为空，桌面 Java 导航视图收不到事件，模块也无
 参考项目 [Gemini-For-HyperOS4](https://github.com/fulu2778/Gemini-For-HyperOS4) 同样在
 system_server 内完成电源键与系统入口接管。
 
+## 性能设计
+
+`InputEventReceiver.dispatchInputEvent` 是全系统最热的输入路径，模块回调按下面的顺序逐级收敛，
+目标是不给输入分发增加可观测的负担：
+
+1. **常量级预筛**：来源（触摸屏）与动作类型先过滤，非触摸、非按下/移动/抬起/取消事件立即返回。
+2. **无锁快路径**：用 volatile 缓存的手势条上边界比较坐标，屏幕中部的事件不进入同步块，
+   因此滚动、输入法等高频 `MOVE` 不会争抢模块锁。几何在每次 `ACTION_DOWN` 时按窗口高度校准，
+   旋转/分屏后自动刷新。
+3. **缓存反射**：导航条 `isVisible()`、`KeyguardManager.isKeyguardLocked()`、
+   `DisplayContent.getDisplayId()`、`voiceinteraction` 的 `showSessionForActiveService`
+   等句柄首次解析后缓存，热路径不再做方法查找。
+4. **零分配**：判定全程只用基本类型与预先分配的小环数组，不构造对象、不加延迟任务、不建线程。
+5. **去重逻辑独立**：乱序/重复副本过滤拆到 `EventDeduplicator`，纯数值实现并有单元测试。
+
+日志只在状态变化（可见/隐藏切换）与真正触发时输出，不参与热路径判断。
+
 ## 适用范围
 
 - HyperOS 4 / Android 17（在 Redmi K90 Pro Max，OS4.0.6.0.XPMCNXM 上实测）

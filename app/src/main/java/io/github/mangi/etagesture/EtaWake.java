@@ -22,10 +22,16 @@ import io.github.libxposed.api.XposedModule;
  * `showSessionForActiveService`，由系统直接显示 Eta 的助理会话；
  * 失败时回退为启动 Eta 的 ASSIST 桥接 Activity。system_server 的启动不受
  * 第三方应用后台启动限制影响。唤醒成功后按开关短震一次作为反馈。
+ *
+ * 反射句柄在首次使用时解析并缓存，避免每次唤醒都做方法查找。
  */
 final class EtaWake {
     private EtaWake() {
     }
+
+    private static volatile Method getServiceMethod;
+    private static volatile Method asInterfaceMethod;
+    private static volatile Method showSessionMethod;
 
     static void launch(Context context, XposedModule module, boolean vibrate) {
         boolean shown = showAssistantSession(module);
@@ -39,30 +45,41 @@ final class EtaWake {
 
     private static boolean showAssistantSession(XposedModule module) {
         try {
-            IBinder binder = (IBinder) Class.forName("android.os.ServiceManager")
-                    .getMethod("getService", String.class)
-                    .invoke(null, "voiceinteraction");
+            Method getService = getServiceMethod;
+            if (getService == null) {
+                getService = Class.forName("android.os.ServiceManager")
+                        .getMethod("getService", String.class);
+                getServiceMethod = getService;
+            }
+            IBinder binder = (IBinder) getService.invoke(null, "voiceinteraction");
             if (binder == null) {
                 log(module, "voiceinteraction 服务不可用", null);
                 return false;
             }
-            Object service = Class.forName(
-                            "com.android.internal.app.IVoiceInteractionManagerService$Stub")
-                    .getMethod("asInterface", IBinder.class)
-                    .invoke(null, binder);
-            Method show = null;
-            for (Method method : service.getClass().getMethods()) {
-                if ("showSessionForActiveService".equals(method.getName())
-                        && method.getParameterTypes().length == 5) {
-                    show = method;
-                    break;
-                }
+            Method asInterface = asInterfaceMethod;
+            if (asInterface == null) {
+                asInterface = Class.forName(
+                                "com.android.internal.app.IVoiceInteractionManagerService$Stub")
+                        .getMethod("asInterface", IBinder.class);
+                asInterfaceMethod = asInterface;
             }
+            Object service = asInterface.invoke(null, binder);
+            Method show = showSessionMethod;
             if (show == null) {
-                log(module, "voiceinteraction 缺少 showSessionForActiveService/5", null);
-                return false;
+                for (Method method : service.getClass().getMethods()) {
+                    if ("showSessionForActiveService".equals(method.getName())
+                            && method.getParameterTypes().length == 5) {
+                        method.setAccessible(true);
+                        show = method;
+                        break;
+                    }
+                }
+                if (show == null) {
+                    log(module, "voiceinteraction 缺少 showSessionForActiveService/5", null);
+                    return false;
+                }
+                showSessionMethod = show;
             }
-            show.setAccessible(true);
             Object result = show.invoke(service, new Bundle(), showFlags(), null, null, null);
             if (Boolean.TRUE.equals(result)) {
                 log(module, "已通过助理会话唤出 Eta", null);
