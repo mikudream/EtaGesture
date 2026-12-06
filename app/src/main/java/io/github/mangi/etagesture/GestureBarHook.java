@@ -67,6 +67,38 @@ public final class GestureBarHook {
         log(module, "已挂钩 InputEventReceiver.dispatchInputEvent", null);
 
         installDisplayPolicyProbe(module, classLoader);
+        installDisplayContentProbe(module, classLoader);
+    }
+
+    /** 捕获默认显示的 DisplayContent，用它的实时 mDisplayPolicy 兜底。 */
+    private static void installDisplayContentProbe(XposedModule module, ClassLoader classLoader) {
+        try {
+            Class<?> type = Class.forName("com.android.server.wm.DisplayContent", false, classLoader);
+            int index = 0;
+            for (Constructor<?> constructor : type.getDeclaredConstructors()) {
+                try {
+                    constructor.setAccessible(true);
+                    int id = index++;
+                    module.hook(constructor)
+                            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .setId("eta.display-content-" + id)
+                            .intercept(chain -> {
+                                Object result = chain.proceed();
+                                Object content = chain.getThisObject();
+                                if (Monitor.displayIdOf(content) == 0
+                                        && Monitor.captureDisplayContent(content)) {
+                                    log(module, "已捕获显示 0 的 DisplayContent", null);
+                                }
+                                return result;
+                            });
+                } catch (Throwable ignored) {
+                    // 单个构造器不可 Hook 时继续尝试其它构造器。
+                }
+            }
+            log(module, "已挂钩 DisplayContent 构造器", null);
+        } catch (Throwable t) {
+            log(module, "DisplayContent 探测不可用", t);
+        }
     }
 
     /**
@@ -89,7 +121,15 @@ public final class GestureBarHook {
                             .setId("eta.display-policy-" + id)
                             .intercept(chain -> {
                                 Object result = chain.proceed();
-                                Monitor.captureDisplayPolicy(chain.getThisObject());
+                                // 只认默认显示（display 0）的策略；Eta 等模块可能创建虚拟屏，
+                                // 若把虚拟屏的 DisplayPolicy 存下来，默认屏的导航条状态就永远读不到。
+                                Object displayContent = chain.getArg(1);
+                                if (Monitor.displayIdOf(displayContent) == 0) {
+                                    Object policy = chain.getThisObject();
+                                    if (Monitor.captureDisplayPolicy(policy)) {
+                                        log(module, "已捕获显示 0 的 DisplayPolicy", null);
+                                    }
+                                }
                                 return result;
                             });
                 } catch (Throwable ignored) {
@@ -135,9 +175,13 @@ public final class GestureBarHook {
         private static boolean loggedFirstTouch;
         private static boolean loggedMissingContext;
         private static volatile Object displayPolicy;
+        private static volatile Object defaultDisplayContent;
         private static volatile Field immersiveModeField;
         private static volatile Field navigationBarField;
+        private static volatile Field displayContentPolicyField;
         private static Boolean lastBarHidden;
+        private static boolean loggedPolicyMissing;
+        private static boolean loggedProbeFailure;
 
         private Monitor() {
         }
@@ -149,10 +193,49 @@ public final class GestureBarHook {
             }
         }
 
-        static void captureDisplayPolicy(Object policy) {
-            if (policy != null) {
-                displayPolicy = policy;
+        static boolean captureDisplayPolicy(Object policy) {
+            if (policy == null) {
+                return false;
             }
+            boolean changed = displayPolicy != policy;
+            displayPolicy = policy;
+            return changed;
+        }
+
+        static boolean captureDisplayContent(Object content) {
+            if (content == null) {
+                return false;
+            }
+            boolean changed = defaultDisplayContent != content;
+            defaultDisplayContent = content;
+            return changed;
+        }
+
+        static int displayIdOf(Object displayContent) {
+            if (displayContent == null) {
+                return -1;
+            }
+            try {
+                Method getter = displayContent.getClass().getMethod("getDisplayId");
+                getter.setAccessible(true);
+                Object value = getter.invoke(displayContent);
+                if (value instanceof Integer) {
+                    return (Integer) value;
+                }
+            } catch (Throwable ignored) {
+                // 继续尝试字段。
+            }
+            try {
+                Field field = displayContent.getClass().getDeclaredField("mDisplayId");
+                field.setAccessible(true);
+                Object value = field.get(displayContent);
+                if (value instanceof Integer) {
+                    return (Integer) value;
+                }
+            } catch (Throwable ignored) {
+                // 无法解析显示 ID。
+            }
+            return -1;
         }
 
         static void onInput(MotionEvent event, Object receiver) {
@@ -292,8 +375,12 @@ public final class GestureBarHook {
          * 可能导致正常模式被误判为隐藏。
          */
         private static Boolean systemBarHidden(Context current) {
-            Object policy = displayPolicy;
+            Object policy = resolveDisplayPolicy();
             if (policy == null) {
+                if (!loggedPolicyMissing) {
+                    loggedPolicyMissing = true;
+                    log(module, "DisplayPolicy 尚未捕获，无法判断全屏", null);
+                }
                 return null;
             }
             try {
@@ -316,9 +403,35 @@ public final class GestureBarHook {
                     immersiveModeField = immersive;
                 }
                 return immersive.getBoolean(policy);
-            } catch (Throwable ignored) {
+            } catch (Throwable throwable) {
+                if (!loggedProbeFailure) {
+                    loggedProbeFailure = true;
+                    log(module, "读取导航条可见性失败: " + throwable, null);
+                }
                 return null;
             }
+        }
+
+        /** 默认显示的实时 DisplayPolicy；优先从 DisplayContent 读取，避免持有过期实例。 */
+        private static Object resolveDisplayPolicy() {
+            Object content = defaultDisplayContent;
+            if (content != null) {
+                try {
+                    Field field = displayContentPolicyField;
+                    if (field == null) {
+                        field = content.getClass().getDeclaredField("mDisplayPolicy");
+                        field.setAccessible(true);
+                        displayContentPolicyField = field;
+                    }
+                    Object policy = field.get(content);
+                    if (policy != null) {
+                        return policy;
+                    }
+                } catch (Throwable ignored) {
+                    // 字段缺失时退回构造器捕获的实例。
+                }
+            }
+            return displayPolicy;
         }
 
         private static boolean isKeyguardLocked(Context current) {

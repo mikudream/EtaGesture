@@ -16,7 +16,7 @@
 - 识别后先通过 `voiceinteraction` Binder 调 `showSessionForActiveService`，由系统直接显示 Eta 助理会话（与长按电源键一致）；失败时回退向 `io.github.mangi.eta/io.github.mangi.eta.agent.voice.EtaVoiceAssistActivity` 发送 `ACTION_ASSIST`。
 - **唤醒后震动反馈**：会话成功显示或 Activity 启动成功后短震一次，可在设置页关闭。
 - **隐藏桌面图标**：设置页可隐藏/恢复桌面图标，隐藏后双击与模块功能不受影响。
-- **全屏/沉浸式不再误触发**：手势条被系统隐藏时（`DisplayPolicy` 中的导航条窗口不可见），双击手势条位置也不会唤出 Eta；手势条重新可见后自动恢复。
+- **全屏/沉浸式不再误触发**：手势条被系统隐藏时（`DisplayPolicy` 中的导航条窗口不可见），双击手势条位置也不会唤出 Eta；手势条重新可见后自动恢复。只认默认显示（display 0）的策略，并通过 `DisplayContent` 读取实时 `DisplayPolicy`，避免 Eta 虚拟屏或过期实例导致判断失效。
 - 设置页开关实时生效（RemotePreferences），无需重启；日志标签 `[EtaGesture]`。
 
 ## 为什么在 system_server 里做
@@ -80,6 +80,7 @@ Redmi K90 Pro Max（HyperOS 4 / OS4.0.6.0.XPMCNXM，Android 17）：
 | 双击手势条 | 触发一次，Eta 助手浮窗覆盖当前应用（不切换任务） |
 | 连续多次双击 | 每次双击各触发一次 |
 | 会话路径日志 | `已通过助理会话唤出 Eta` |
+| 全屏手势条隐藏 | 游戏全屏下日志出现 `手势条当前隐藏，忽略双击`，不触发；退出全屏后恢复 `手势条当前可见` 并正常触发 |
 | 震动反馈 | `dumpsys vibrator_manager` 的 Recent vibrations 中每次唤醒都出现 `android (uid=1000) | usage: TOUCH | Prebaked=CLICK` |
 | 隐藏桌面图标 | 隐藏后 `cmd package query-activities` 不再解析到本应用；关闭开关后恢复 |
 
@@ -102,6 +103,9 @@ adb logcat -s "[EtaGesture]"
 模块载入 process=system
 已挂钩 InputEventReceiver.dispatchInputEvent
 已挂钩 DisplayPolicy 构造器（全屏手势条隐藏判定）
+已挂钩 DisplayContent 构造器
+已捕获显示 0 的 DisplayPolicy
+已捕获显示 0 的 DisplayContent
 手势条输入监听已生效          （第一次在底部横条上触摸后）
 手势条当前隐藏，忽略双击      （进入全屏/沉浸式时）
 手势条当前可见                （退出全屏后）
