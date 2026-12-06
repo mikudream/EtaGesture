@@ -79,13 +79,20 @@ system_server 内完成电源键与系统入口接管。
 ### 隐藏桌面图标
 
 设置页打开「隐藏桌面图标」并确认后，桌面图标立即消失（双击手势条与模块功能不受影响）。
-如需再次打开设置，执行：
 
-```text
-adb shell am start -n io.github.mangi.etagesture/.SettingsActivity
-```
+隐藏只禁用桌面入口 alias（`MAIN + CATEGORY_LAUNCHER`）。模块另有一个**常驻**的
+`MAIN + CATEGORY_INFO` 入口（`.SettingsInfoAlias`）：
 
-设置页里再关闭该开关即可恢复图标；隐藏状态会保存在本机，应用升级后保持。
+- 桌面启动器只查询 `CATEGORY_LAUNCHER`，所以它不会出现在桌面；
+- `PackageManager.getLaunchIntentForPackage()` 会**优先**解析 `CATEGORY_INFO`，
+  因此 LSPosed 管理器的「打开」在图标隐藏后依然可用。
+
+恢复图标的两种方式：
+
+1. LSPosed 管理器 → 模块 → Eta 手势 →「打开」→ 关闭「隐藏桌面图标」
+2. `adb shell am start -n io.github.mangi.etagesture/.SettingsActivity`
+
+隐藏状态会保存在本机，应用升级后保持。
 
 ## 实机验证
 
@@ -99,7 +106,7 @@ Redmi K90 Pro Max（HyperOS 4 / OS4.0.6.0.XPMCNXM，Android 17）：
 | 会话路径日志 | `已通过助理会话唤出 Eta` |
 | 全屏手势条隐藏 | 游戏全屏下日志出现 `手势条当前隐藏，忽略双击`，不触发；退出全屏后恢复 `手势条当前可见` 并正常触发 |
 | 震动反馈 | `dumpsys vibrator_manager` 的 Recent vibrations 中每次唤醒都出现 `android (uid=1000) | usage: TOUCH | Prebaked=CLICK` |
-| 隐藏桌面图标 | 隐藏后 `cmd package query-activities` 不再解析到本应用；关闭开关后恢复 |
+| 隐藏桌面图标 | 隐藏后 `CATEGORY_LAUNCHER` 查询不再返回本应用（桌面无图标），`CATEGORY_INFO` 查询仍返回 `.SettingsInfoAlias` 且可正常启动设置页（LSPosed「打开」可用）；关闭开关后图标恢复 |
 
 ![双击唤出 Eta 助手浮窗](docs/overlay.png)
 
