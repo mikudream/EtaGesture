@@ -35,19 +35,26 @@ final class CircleToSearchInvoker {
         try {
             context.getPackageManager().getPackageInfo(Constants.GOOGLE_PACKAGE, 0);
         } catch (PackageManager.NameNotFoundException | SecurityException e) {
+            DebugLog.write("isAvailable: google package missing: " + e);
             return false;
         }
         try {
             Intent intent = new Intent(Constants.CONTEXTUAL_SEARCH_ACTION)
                     .setPackage(Constants.GOOGLE_PACKAGE);
             if (context.getPackageManager().resolveActivity(intent, 0) == null) {
+                DebugLog.write("isAvailable: CS action unresolved");
                 return false;
             }
         } catch (Throwable t) {
+            DebugLog.write("isAvailable: resolve failed: " + t);
             return false;
         }
         IBinder binder = serviceBinder();
-        return binder != null && binder.isBinderAlive();
+        if (binder == null || !binder.isBinderAlive()) {
+            DebugLog.write("isAvailable: contextual_search binder missing");
+            return false;
+        }
+        return true;
     }
 
     /** 返回 true 表示系统识屏已经接过请求。 */
@@ -67,6 +74,7 @@ final class CircleToSearchInvoker {
             }
             Method start = startMethod(service);
             if (start == null) {
+                DebugLog.write("trigger: startContextualSearch not found");
                 return false;
             }
             if (startNeedsConfig) {
@@ -74,8 +82,11 @@ final class CircleToSearchInvoker {
             } else {
                 start.invoke(service, Constants.CONTEXTUAL_SEARCH_ENTRYPOINT);
             }
+            DebugLog.write("trigger: ok entry=" + Constants.CONTEXTUAL_SEARCH_ENTRYPOINT
+                    + " config=" + startNeedsConfig);
             return true;
         } catch (Throwable t) {
+            DebugLog.write("trigger failed: " + t);
             return false;
         }
     }

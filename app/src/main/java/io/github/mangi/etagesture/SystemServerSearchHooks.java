@@ -192,17 +192,21 @@ final class SystemServerSearchHooks {
         }
     }
 
-    /** 只放行系统级的超级小爱与小米桌面。 */
+    /** 只放行系统进程、超级小爱与小米桌面。 */
     private static boolean allowedCaller(Object service) {
         if (!Prefs.screenSearchEnabled()) {
             return false;
         }
         try {
+            int callingUid = Binder.getCallingUid();
+            if (callingUid == android.os.Process.SYSTEM_UID) {
+                // 模块自己从 system_server 触发识屏时走这条路径。
+                return true;
+            }
             Context context = contextOf(service);
             if (context == null) {
                 return false;
             }
-            int callingUid = Binder.getCallingUid();
             String[] candidates = {
                     Constants.VOICEASSIST_PACKAGE,
                     Constants.XIAOMI_LAUNCHER_PACKAGE,

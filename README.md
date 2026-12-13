@@ -16,7 +16,7 @@
 - 识别后先通过 `voiceinteraction` Binder 调 `showSessionForActiveService`，由系统直接显示 Eta 助理会话（与长按电源键一致）；失败时回退向 `io.github.mangi.eta/io.github.mangi.eta.agent.voice.EtaVoiceAssistActivity` 发送 `ACTION_ASSIST`。
 - **唤醒后震动反馈**：会话成功显示或 Activity 启动成功后短震一次，可在设置页关闭。
 - **隐藏桌面图标**：设置页可隐藏/恢复桌面图标，隐藏后双击与模块功能不受影响。
-- **长按手势条唤出 Google 识屏**：把 HyperOS 的「长按手势提示线 → 超级小爱识屏」转交给 Google 的一圈即搜（Circle to Search）。任何一步失败都回退小爱识屏，不会出现长按无反应。
+- **长按手势条唤出 Google 识屏**：桌面长按手势提示线时会向超级小爱发识屏请求（**即使小爱未安装也会发**），模块在 `system_server` 拦截这次启动请求，改为调用系统 `contextual_search` 唤起 Google 的一圈即搜（Circle to Search）。不依赖也不 hook 小爱。
 - **全屏/沉浸式不再误触发**：手势条被系统隐藏时（`DisplayPolicy` 中的导航条窗口不可见），双击手势条位置也不会唤出 Eta；手势条重新可见后自动恢复。只认默认显示（display 0）的策略，并通过 `DisplayContent` 读取实时 `DisplayPolicy`，避免 Eta 虚拟屏或过期实例导致判断失效。
 - 设置页开关实时生效（RemotePreferences），无需重启；日志标签 `[EtaGesture]`。
 
@@ -63,7 +63,7 @@ system_server 内完成电源键与系统入口接管。
 - HyperOS 4 / Android 17（在 Redmi K90 Pro Max，OS4.0.6.0.XPMCNXM 上实测）
 - LSPosed（支持 libxposed API 102）
 - 已安装 Eta，并建议将 Eta 设为默认数字助理
-- 长按识屏另需：已安装 Google App，且系统导航设置为「长按手势提示线 → 超级小爱识屏」
+- 长按识屏另需：已安装 Google App，且系统「长按手势提示线」设为「超级小爱识屏」（无需安装小爱同学）
 
 ## 安装
 
@@ -74,7 +74,6 @@ system_server 内完成电源键与系统入口接管。
    | 包名 | 用途 |
    |---|---|
    | `system` | 观察 system_server 手势监视器输入并唤出 Eta 助理会话 |
-   | `com.miui.voiceassist` | 把「长按手势条识屏」从小爱转交给 Google 识屏 |
    | `com.google.android.googlequicksearchbox` | 让 Google 认为本机具备一圈即搜资格 |
 
 4. 重启手机
@@ -82,43 +81,55 @@ system_server 内完成电源键与系统入口接管。
 
 ### 长按手势条唤出 Google 识屏
 
-前置条件（缺一不可）：
+前置条件：
 
 1. 系统设置 → 系统导航方式 → **长按手势提示线** 选择 **超级小爱识屏**
+   （`settings get secure NavLongPress` 应为 `VoiceAssistantScreenRecognizer`；
+   **不需要安装小爱同学**，它只是桌面发请求的目标包名）
 2. 已安装 Google App
-3. LSPosed 作用域已勾选 `com.miui.voiceassist` 与 `com.google.android.googlequicksearchbox`，并已重启手机
+3. LSPosed 作用域已勾选 `com.google.android.googlequicksearchbox`，并已重启手机
 4. 设置页「长按手势条唤出 Google 识屏」开关已打开（默认开启）
 
-实现路径（与系统识屏同一条链路）：
+实现路径：
 
 ```
-长按手势条
-  → HyperOS 生成 ACTION_ASSIST + start_screen_recognition + triggerType=NavLongPress
-  → 小爱 VoiceService.onStartCommand（com.miui.voiceassist，模块拦截）
-  → contextual_search Binder（system_server 放行小爱 UID、识屏包指向 Google）
+桌面（Flutter）判定长按
+  → ActivityManagerService.startService(
+       action=android.intent.action.ASSIST,
+       comp=com.miui.voiceassist/com.xiaomi.voiceassistant.VoiceService,
+       voice_assist_function_key=start_screen_recognition,
+       triggerType=NavLongPress,
+       voice_assist_start_from_key=long_press_fullscreen_gesture_line)
+  → 模块在 system_server 命中签名：取消原启动
+  → contextual_search Binder（识屏包由模块指向 Google App）
   → Google App 一圈即搜浮层（Google 进程内补齐机型/特性资格）
 ```
 
-失败时（Google 未安装、识屏服务不可用、Binder 调用异常）会继续执行小爱的原识屏逻辑。
+说明：
 
-注意：修改该开关后需要重启手机（Google App 进程内的机型伪装只在进程启动时生效）。
+- 只有在桌面发出上述固定签名的识屏请求时才接管，普通助理请求不受影响；
+- 长按手势本身由桌面判定，全屏/沉浸式（手势条隐藏）时桌面不会发请求，因此不会误触发；
+- 触发失败（Google 未装、识屏服务不可用）时保留原请求，不影响系统原有行为；
+- 与双击共用 800ms 冷却，避免同一次长按被多次投递时重复唤起；
+- 修改开关后建议重启手机（Google App 进程内的机型伪装只在进程启动时生效）。
 
 ### 验证长按识屏
 
 ```text
-adb shell settings get secure NavLongPress              # 应为 VoiceAssistantScreenRecognizer
-adb logcat -s "[EtaGesture]"                            # 应看到：
-  已挂钩 VoiceService.onStartCommand（长按识屏）
+adb logcat -s "[EtaGesture]"                      # 应看到：
+  模块载入 process=com.google.android.googlequicksearchbox
   Google App 资格补齐已安装
+  已挂钩 ActivityManagerService 识屏请求（长按手势条）
   长按手势条识屏已交给 Google（Circle to Search）
 
-# 在桌面上模拟长按手势条（800ms 按住不动）
-adb shell input swipe 600 2580 600 2580 800
-adb shell dumpsys window | grep -i mCurrentFocus        # 应出现 Google App 的识屏界面
+# 在桌面上模拟长按手势条（900ms 按住不动）
+adb shell input swipe 600 2580 600 2580 900
+adb shell dumpsys window | grep -i mCurrentFocus  # 应出现 Google App 的识屏界面
 ```
 
-若日志只有「Google 识屏不可用，保留小爱识屏」或「触发 Google 识屏失败」，说明对应环节未就绪，
-此时长按仍会走小爱识屏（功能不丢）。
+若日志没有「已挂钩 ActivityManagerService 识屏请求」，说明该 ROM 的请求路径不同；
+若出现「触发 Google 识屏失败」，可查看 `/data/system/etagesture-debug.log` 里的失败原因
+（诊断日志只在失败时写入）。
 
 ### 隐藏桌面图标
 
@@ -204,5 +215,5 @@ adb logcat -s "[EtaGesture]"
 
 - 依赖 system_server 的手势监视器能收到手势条这一路输入；若某些 ROM 把它完全交给其它进程，模块不会生效（日志可区分）。
 - 首选会话路径要求 Eta 是默认数字助理；否则回退启动 Eta 的 ASSIST 桥接 Activity。
-- 不包含长按手势条、电源键等其它入口，避免与 Eta 自身或其它模块冲突。
+- 长按手势条只接管「桌面 → 小爱 VoiceService」的识屏请求，不拦截普通助理请求。
 - Google/厂商 ROM 升级后若方法签名变化，需要按新版本适配。
