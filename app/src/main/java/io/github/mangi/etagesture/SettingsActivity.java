@@ -27,6 +27,7 @@ public final class SettingsActivity extends Activity implements App.ServiceListe
 
     private Switch toggle;
     private Switch vibrateToggle;
+    private Switch screenSearchToggle;
     private Switch hideIconToggle;
     private TextView status;
     private SharedPreferences remotePreferences;
@@ -91,6 +92,19 @@ public final class SettingsActivity extends Activity implements App.ServiceListe
             }
         });
 
+        screenSearchToggle = addSwitch(root, R.string.settings_screen_search,
+                (buttonView, isChecked) -> {
+                    if (!updating) {
+                        writeRemoteBoolean(Constants.KEY_SCREEN_SEARCH, isChecked);
+                    }
+                });
+
+        TextView screenSearchHint = new TextView(this);
+        screenSearchHint.setText(R.string.settings_screen_search_summary);
+        screenSearchHint.setTextSize(12);
+        screenSearchHint.setPadding(0, dp(4), 0, dp(12));
+        root.addView(screenSearchHint, matchWidth());
+
         hideIconToggle = addSwitch(root, R.string.settings_hide_icon, (buttonView, isChecked) -> {
             if (updating) {
                 return;
@@ -143,11 +157,15 @@ public final class SettingsActivity extends Activity implements App.ServiceListe
         boolean connected = preferences != null;
         boolean enabled = !connected || preferences.getBoolean(Constants.KEY_ENABLED, true);
         boolean vibrate = !connected || preferences.getBoolean(Constants.KEY_VIBRATE, true);
+        boolean screenSearch = !connected
+                || preferences.getBoolean(Constants.KEY_SCREEN_SEARCH, true);
         updating = true;
         toggle.setEnabled(connected);
         toggle.setChecked(connected && enabled);
         vibrateToggle.setEnabled(connected);
         vibrateToggle.setChecked(connected && vibrate);
+        screenSearchToggle.setEnabled(connected);
+        screenSearchToggle.setChecked(connected && screenSearch);
         updating = false;
         status.setText(connected
                 ? R.string.settings_status_connected

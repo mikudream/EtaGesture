@@ -4,6 +4,8 @@
     <string name="settings_subtitle">双击手势导航条，唤出 Eta 助手浮窗</string>
     <string name="settings_toggle">启用手势条双击</string>
     <string name="settings_vibrate">唤醒后震动反馈</string>
+    <string name="settings_screen_search">长按手势条唤出 Google 识屏</string>
+    <string name="settings_screen_search_summary">系统设置 → 系统导航方式 → 把「长按手势提示线」设为「超级小爱识屏」。\n开启后长按手势条会唤起 Google 的一圈即搜；关闭则恢复小爱识屏。修改后需重启手机生效（Google App 进程）。</string>
     <string name="settings_hide_icon">隐藏桌面图标</string>
     <string name="settings_hide_icon_summary">只隐藏桌面图标；隐藏后仍可从 LSPosed 管理器的「打开」进入本设置页。</string>
     <string name="settings_status_connected">LSPosed 已连接，开关立即生效</string>
@@ -12,5 +14,5 @@
     <string name="hide_icon_confirm_title">隐藏桌面图标？</string>
     <string name="hide_icon_confirm_message">桌面图标会消失，双击手势条与模块功能不受影响。\n\n隐藏后仍有两种方式进入本页：\n1. LSPosed 管理器 → 模块 → Eta 手势 →「打开」\n2. adb shell am start -n io.github.mangi.etagesture/.SettingsActivity</string>
     <string name="hidden_toast">已隐藏桌面图标</string>
-    <string name="settings_hint">需要 Eta 为默认数字助理，或已授予 Eta 悬浮窗权限，否则双击可能没有可见界面。\n\nLSPosed 作用域只需勾选 system（system_server）；修改开关后下一次双击立即生效。\n日志标签：[EtaGesture]</string>
+    <string name="settings_hint">需要 Eta 为默认数字助理，或已授予 Eta 悬浮窗权限，否则双击可能没有可见界面。\n\nLSPosed 作用域需勾选 system、com.miui.voiceassist、com.google.android.googlequicksearchbox；修改开关后下一次双击立即生效。\n日志标签：[EtaGesture]</string>
 </resources>
