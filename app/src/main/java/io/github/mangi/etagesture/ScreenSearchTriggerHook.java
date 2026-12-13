@@ -94,6 +94,7 @@ final class ScreenSearchTriggerHook {
         boolean triggered = CircleToSearchInvoker.trigger();
         if (triggered) {
             Logs.info(module, "长按手势条识屏已交给 Google（Circle to Search）");
+            Feedback.click(SystemContext.get(), module);
         } else {
             Logs.warn(module, "触发 Google 识屏失败，保留原启动请求", null);
             DebugLog.write("screen search trigger failed");

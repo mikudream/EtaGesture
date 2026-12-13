@@ -4,9 +4,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.IBinder;
-import android.os.VibrationEffect;
-import android.os.Vibrator;
-import android.os.VibratorManager;
 import android.service.voice.VoiceInteractionSession;
 import android.util.Log;
 
@@ -39,7 +36,7 @@ final class EtaWake {
             shown = startAssistActivity(context, module);
         }
         if (shown && vibrate) {
-            vibrate(context, module);
+            Feedback.click(context, module);
         }
     }
 
@@ -123,22 +120,6 @@ final class EtaWake {
         } catch (Throwable t) {
             log(module, "启动 Eta 助手失败（确认 Eta 已安装）", t);
             return false;
-        }
-    }
-
-    /** 唤醒成功后的轻触反馈；震动不可用时只记录日志。 */
-    private static void vibrate(Context context, XposedModule module) {
-        try {
-            VibratorManager manager = context.getSystemService(VibratorManager.class);
-            Vibrator vibrator = manager != null
-                    ? manager.getDefaultVibrator()
-                    : context.getSystemService(Vibrator.class);
-            if (vibrator == null || !vibrator.hasVibrator()) {
-                return;
-            }
-            vibrator.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK));
-        } catch (Throwable t) {
-            log(module, "震动反馈失败", t);
         }
     }
 

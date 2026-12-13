@@ -1,176 +1,95 @@
 # Eta 手势（EtaGesture）
 
-在 HyperOS 4（Android 17，含国行小米）上，为手势导航条增加：
-
-- **双击小白条** → 唤出 **Eta 助手浮窗**（与长按电源键唤出同一个界面）
-
-这是一个**独立**的 libxposed API 102 模块，不修改 Eta 本体；Eta 保持官方版本即可。首选路径通过系统助理会话直接唤出浮窗，不依赖 Eta 的 Activity；只有会话不可用时才回退启动 Eta 的 ASSIST 桥接 Activity。
-
-![设置页](docs/screenshot.png)
+HyperOS 4 手势条增强的 LSPosed 模块：**双击**手势条唤出 **Eta 助手浮窗**，**长按**手势条唤出
+**Google 一圈即搜**（Circle to Search）。全部复用系统手势逻辑，不监听、不消费触摸事件。
 
 ## 功能
 
-- 在 system_server 进程旁路观察输入事件，只在底部手势条区域识别双击，不消费触摸、不改变系统手势。
-- 判定条件：单指、按下与抬起都在手势条区域、位移不超过触摸阈值、时长不超过长按阈值；第二下与第一下抬手的间隔、两次落点距离受系统双击阈值约束。
-- 三键/双键导航、锁屏、开关关闭时不触发；多指、滑动、取消都会作废当前按压。
-- 识别后先通过 `voiceinteraction` Binder 调 `showSessionForActiveService`，由系统直接显示 Eta 助理会话（与长按电源键一致）；失败时回退向 `io.github.mangi.eta/io.github.mangi.eta.agent.voice.EtaVoiceAssistActivity` 发送 `ACTION_ASSIST`。
-- **唤醒后震动反馈**：会话成功显示或 Activity 启动成功后短震一次，可在设置页关闭。
-- **隐藏桌面图标**：设置页可隐藏/恢复桌面图标，隐藏后双击与模块功能不受影响。
-- **长按手势条唤出 Google 识屏**：桌面长按手势提示线时会向超级小爱发识屏请求（**即使小爱未安装也会发**），模块在 `system_server` 拦截这次启动请求，改为调用系统 `contextual_search` 唤起 Google 的一圈即搜（Circle to Search）。不依赖也不 hook 小爱。
-- **全屏/沉浸式不再误触发**：手势条被系统隐藏时（`DisplayPolicy` 中的导航条窗口不可见），双击手势条位置也不会唤出 Eta；手势条重新可见后自动恢复。只认默认显示（display 0）的策略，并通过 `DisplayContent` 读取实时 `DisplayPolicy`，避免 Eta 虚拟屏或过期实例导致判断失效。
-- 设置页开关实时生效（RemotePreferences），无需重启；日志标签 `[EtaGesture]`。
+- **双击手势提示线 → Eta 助手浮窗**（与长按电源键唤出同一个界面）
+- **长按手势提示线 → Google 识屏**（一圈即搜）
+- 两种手势成功后都有可选震动反馈（设置页开关，默认开）
+- 设置页可隐藏/恢复桌面图标；隐藏后仍可从 LSPosed 管理器「打开」进入
+- 开关实时生效；日志标签 `[EtaGesture]`
 
-## 为什么在 system_server 里做
+## 原理（全部复用系统逻辑）
 
-HyperOS 4 起手势条触摸由桌面原生手势运行时分发：`dumpsys input` 中
-`[Gesture Monitor] swipe-up` 属于 `com.miui.home`，SystemUI 的 `NavigationBar0` 窗口
-touchable region 为空，桌面 Java 导航视图收不到事件，模块也无法注入桌面进程。
+系统把「双击 / 长按手势提示线」交给超级小爱的 VoiceService 时，桌面会通过
+`ActivityManagerService.startService` 发出一个带固定签名的 `ACTION_ASSIST` 请求——
+**即使小爱未安装也会发**。模块只在 system_server 拦截这两类请求并改道：
 
-本模块只注入 `system`（system_server），挂钩
-`android.view.InputEventReceiver.dispatchInputEvent` 旁路观察 system_server 自己那两个
-常驻全屏 SPY 手势监视器（`miui-gesture`、`vibrator-input`）。命中双击后直接通过
-`voiceinteraction` Binder 调 `showSessionForActiveService` 显示 Eta 助理会话——与长按电源键
-同一条路径，既不受 SystemUI 输入通道生命周期影响，也不会被第三方应用的后台启动 Activity
-限制拦截。会话调用失败时才回退启动 Eta 的 ASSIST 桥接 Activity。
+```
+桌面判定手势
+  → ActivityManagerService.startService(
+       action = android.intent.action.ASSIST,
+       component = com.miui.voiceassist/com.xiaomi.voiceassistant.VoiceService,
+       voice_assist_function_key = wake_up_voice_assist  |  start_screen_recognition,
+       triggerType = NavDoubleClick  |  NavLongPress,
+       voice_assist_start_from_key = ..._gesture_line)
+  → 模块命中签名，取消原启动
+       NavDoubleClick → 取消原启动，改为通过 voiceinteraction 唤起 Eta 助手浮窗
+       NavLongPress   → 取消原启动，改为调用 contextual_search 唤起 Google 识屏
+```
 
-同一物理触摸会同时投递给多个 receiver，桌面的手势识别还可能只向其中一路插入 `CANCEL`。
-因此每个 receiver 维护独立的状态：任一干净事件流识别出双击即可；未移动且时长在阈值内的
-`CANCEL` 当作这次点击的释放，避免只有 `DOWN+CANCEL` 的流被吞掉。触发后统一做 500ms 冷却，
-避免多路重复唤起。
+要点：
 
-参考项目 [Gemini-For-HyperOS4](https://github.com/fulu2778/Gemini-For-HyperOS4) 同样在
-system_server 内完成电源键与系统入口接管。
+- **不监听输入**：没有 `InputEventReceiver` Hook，触摸热路径零开销；
+- **不 hook 小爱**：只认 system_server 里的启动请求，小爱装不装都行；
+- **不需要自己判断全屏**：手势条隐藏时系统不会产生这些请求（实测游戏全屏下双击/长按均无请求）；
+- **不误伤普通请求**：三个字段必须同时命中才接管；
+- **失败回退**：触发失败时保留原请求，不影响系统原有行为；
+- 两条路径与长按识屏共用 500ms 冷却，同一次手势只唤醒一次。
 
-## 性能设计
+## 使用前提
 
-`InputEventReceiver.dispatchInputEvent` 是全系统最热的输入路径，模块回调按下面的顺序逐级收敛，
-目标是不给输入分发增加可观测的负担：
-
-1. **常量级预筛**：来源（触摸屏）与动作类型先过滤，非触摸、非按下/移动/抬起/取消事件立即返回。
-2. **无锁快路径**：用 volatile 缓存的手势条上边界比较坐标，屏幕中部的事件不进入同步块，
-   因此滚动、输入法等高频 `MOVE` 不会争抢模块锁。几何在每次 `ACTION_DOWN` 时按窗口高度校准，
-   旋转/分屏后自动刷新。
-3. **缓存反射**：导航条 `isVisible()`、`KeyguardManager.isKeyguardLocked()`、
-   `DisplayContent.getDisplayId()`、`voiceinteraction` 的 `showSessionForActiveService`
-   等句柄首次解析后缓存，热路径不再做方法查找。
-4. **零分配**：判定全程只用基本类型与预先分配的小环数组，不构造对象、不加延迟任务、不建线程。
-5. **去重逻辑独立**：乱序/重复副本过滤拆到 `EventDeduplicator`，纯数值实现并有单元测试。
-
-日志只在状态变化（可见/隐藏切换）与真正触发时输出，不参与热路径判断。
-
-## 适用范围
-
-- HyperOS 4 / Android 17（在 Redmi K90 Pro Max，OS4.0.6.0.XPMCNXM 上实测）
-- LSPosed（支持 libxposed API 102）
-- 已安装 Eta，并建议将 Eta 设为默认数字助理
-- 长按识屏另需：已安装 Google App，且系统「长按手势提示线」设为「超级小爱识屏」（无需安装小爱同学）
+1. 系统设置 → 系统导航方式：
+   - **双击手势提示线** 设为「语音助手」（`NavDoubleClick=VoiceAssistant`）
+   - **长按手势提示线** 设为「超级小爱识屏」（`NavLongPress=VoiceAssistantScreenRecognizer`）
+   - 两者都**不需要安装小爱同学**，它只是桌面发请求的目标包名
+2. 已安装 Eta（双击唤出用），建议设为默认数字助理
+3. 长按识屏需已安装 Google App
+4. LSPosed 作用域：`system` + `com.google.android.googlequicksearchbox`
 
 ## 安装
 
 1. 安装 APK：`io.github.mangi.etagesture`
-2. 在 LSPosed 中启用模块 **Eta 手势**
-3. 作用域只需勾选：
-
-   | 包名 | 用途 |
-   |---|---|
-   | `system` | 观察 system_server 手势监视器输入并唤出 Eta 助理会话 |
-   | `com.google.android.googlequicksearchbox` | 让 Google 认为本机具备一圈即搜资格 |
-
-4. 重启手机
-5. 打开「Eta 手势」确认状态为「LSPosed 已连接」，按需开关双击、震动与桌面图标
-
-### 长按手势条唤出 Google 识屏
-
-前置条件：
-
-1. 系统设置 → 系统导航方式 → **长按手势提示线** 选择 **超级小爱识屏**
-   （`settings get secure NavLongPress` 应为 `VoiceAssistantScreenRecognizer`；
-   **不需要安装小爱同学**，它只是桌面发请求的目标包名）
-2. 已安装 Google App
-3. LSPosed 作用域已勾选 `com.google.android.googlequicksearchbox`，并已重启手机
-4. 设置页「长按手势条唤出 Google 识屏」开关已打开（默认开启）
-
-实现路径：
-
-```
-桌面（Flutter）判定长按
-  → ActivityManagerService.startService(
-       action=android.intent.action.ASSIST,
-       comp=com.miui.voiceassist/com.xiaomi.voiceassistant.VoiceService,
-       voice_assist_function_key=start_screen_recognition,
-       triggerType=NavLongPress,
-       voice_assist_start_from_key=long_press_fullscreen_gesture_line)
-  → 模块在 system_server 命中签名：取消原启动
-  → contextual_search Binder（识屏包由模块指向 Google App）
-  → Google App 一圈即搜浮层（Google 进程内补齐机型/特性资格）
-```
-
-说明：
-
-- 只有在桌面发出上述固定签名的识屏请求时才接管，普通助理请求不受影响；
-- 长按手势本身由桌面判定，全屏/沉浸式（手势条隐藏）时桌面不会发请求，因此不会误触发；
-- 触发失败（Google 未装、识屏服务不可用）时保留原请求，不影响系统原有行为；
-- 与双击共用 800ms 冷却，避免同一次长按被多次投递时重复唤起；
-- 修改开关后建议重启手机（Google App 进程内的机型伪装只在进程启动时生效）。
-
-### 验证长按识屏
-
-```text
-adb logcat -s "[EtaGesture]"                      # 应看到：
-  模块载入 process=com.google.android.googlequicksearchbox
-  Google App 资格补齐已安装
-  已挂钩 ActivityManagerService 识屏请求（长按手势条）
-  长按手势条识屏已交给 Google（Circle to Search）
-
-# 在桌面上模拟长按手势条（900ms 按住不动）
-adb shell input swipe 600 2580 600 2580 900
-adb shell dumpsys window | grep -i mCurrentFocus  # 应出现 Google App 的识屏界面
-```
-
-若日志没有「已挂钩 ActivityManagerService 识屏请求」，说明该 ROM 的请求路径不同；
-若出现「触发 Google 识屏失败」，可查看 `/data/system/etagesture-debug.log` 里的失败原因
-（诊断日志只在失败时写入）。
+2. 在 LSPosed 中启用模块 **Eta 手势**（`staticScope=true`，作用域按 APK 内 scope.list 自动应用）
+3. 重启手机
+4. 打开「Eta 手势」确认「LSPosed 已连接」，按需开关双击、长按识屏、震动与桌面图标
 
 ### 隐藏桌面图标
 
-设置页打开「隐藏桌面图标」并确认后，桌面图标立即消失（双击手势条与模块功能不受影响）。
-
-隐藏只禁用桌面入口 alias（`MAIN + CATEGORY_LAUNCHER`）。模块另有一个**常驻**的
-`MAIN + CATEGORY_INFO` 入口（`.SettingsInfoAlias`）：
-
-- 桌面启动器只查询 `CATEGORY_LAUNCHER`，所以它不会出现在桌面；
-- `PackageManager.getLaunchIntentForPackage()` 会**优先**解析 `CATEGORY_INFO`，
-  因此 LSPosed 管理器的「打开」在图标隐藏后依然可用。
-
-恢复图标的两种方式：
+设置页开启后桌面图标立即消失。恢复方式：
 
 1. LSPosed 管理器 → 模块 → Eta 手势 →「打开」→ 关闭「隐藏桌面图标」
 2. `adb shell am start -n io.github.mangi.etagesture/.SettingsActivity`
 
-隐藏状态会保存在本机，应用升级后保持。
+隐藏只禁用桌面入口 alias（`MAIN + CATEGORY_LAUNCHER`）；模块另有一个常驻的
+`MAIN + CATEGORY_INFO` 入口（`.SettingsInfoAlias`），桌面看不到，但
+`getLaunchIntentForPackage()` 会优先解析它，所以 LSPosed 的「打开」在图标隐藏后依然可用。
+
+## 设置页开关
+
+| 开关 | 默认 | 说明 |
+| --- | --- | --- |
+| 启用手势条双击 | 开 | 关闭后不再拦截 NavDoubleClick 请求 |
+| 长按手势条唤出 Google 识屏 | 开 | 关闭后恢复系统原行为 |
+| 唤醒后震动反馈 | 开 | 双击/长按成功后各短震一次 |
+| 隐藏桌面图标 | 关 | 见上 |
 
 ## 实机验证
 
-Redmi K90 Pro Max（HyperOS 4 / OS4.0.6.0.XPMCNXM，Android 17）：
+Redmi K90 Pro Max（HyperOS 4 / OS4.0.6.0.XPMCNXM，Android 17），未安装小爱同学：
 
 | 操作 | 结果 |
 | --- | --- |
-| 单击手势条 | 不触发 |
-| 双击手势条 | 触发一次，Eta 助手浮窗覆盖当前应用（不切换任务） |
-| 连续多次双击 | 每次双击各触发一次 |
-| 会话路径日志 | `已通过助理会话唤出 Eta` |
-| 全屏手势条隐藏 | 游戏全屏下日志出现 `手势条当前隐藏，忽略双击`，不触发；退出全屏后恢复 `手势条当前可见` 并正常触发 |
-| 震动反馈 | `dumpsys vibrator_manager` 的 Recent vibrations 中每次唤醒都出现 `android (uid=1000) | usage: TOUCH | Prebaked=CLICK` |
-| 隐藏桌面图标 | 隐藏后 `CATEGORY_LAUNCHER` 查询不再返回本应用（桌面无图标），`CATEGORY_INFO` 查询仍返回 `.SettingsInfoAlias` 且可正常启动设置页（LSPosed「打开」可用）；关闭开关后图标恢复 |
-
-![双击唤出 Eta 助手浮窗](docs/overlay.png)
-
-对应日志：`[EtaGesture] 手势条输入监听已生效`、`[EtaGesture] 手势条双击，唤出 Eta 助手浮窗`、
-`[EtaGesture] 已通过助理会话唤出 Eta`。
+| 桌面双击手势条 | 焦点 → `EtaAssistantOverlay`，小爱未被唤起 |
+| 桌面长按手势条 | 焦点 → `com.google.android.googlequicksearchbox/...ContextualSearchEntrypoint` |
+| 震动反馈 | `dumpsys vibrator_manager` 每次触发都出现 `uid=1000 … Prebaked=CLICK` |
+| 游戏全屏双击/长按 | 焦点保持游戏，无任何请求、不触发 |
+| 双击开关关闭 | 双击无反应（请求放行，系统原逻辑执行） |
+| 单元测试 | `ScreenSearchRequestTest` / `EtaDoubleTapRequestTest` 共 12 项通过 |
 
 ## 排障
-
-日志统一带 `[EtaGesture]` 前缀：
 
 ```text
 adb logcat -s "[EtaGesture]"
@@ -180,40 +99,23 @@ adb logcat -s "[EtaGesture]"
 
 ```text
 模块载入 process=system
-已挂钩 InputEventReceiver.dispatchInputEvent
-已挂钩 DisplayPolicy 构造器（全屏手势条隐藏判定）
-已挂钩 DisplayContent 构造器
-已捕获显示 0 的 DisplayPolicy
-已捕获显示 0 的 DisplayContent
-手势条输入监听已生效          （第一次在底部横条上触摸后）
-手势条当前隐藏，忽略双击      （进入全屏/沉浸式时）
-手势条当前可见                （退出全屏后）
-手势条双击，唤出 Eta 助手浮窗
-已通过助理会话唤出 Eta        （无此条时看下一行）
-已启动 Eta ASSIST 桥接 Activity
+系统识屏服务 Hook 已安装
+已挂钩 ActivityManagerService 双击唤醒请求
+已挂钩 ActivityManagerService 识屏请求（长按手势条）
 ```
 
-常见问题：
-
-- 双击无反应：确认 LSPosed 作用域勾选 `system` 且已重启；日志没有「已挂钩」说明模块未注入 system_server。
-- 有触发日志但没有界面：把 Eta 设为默认数字助理（首选会话路径），或确认 Eta 已安装且悬浮窗权限可用（回退路径）。
-- 单击就触发/触发两次：本模块已按事件时间去重并做 500ms 触发冷却；若仍复现，请附日志。
-- 三键导航下不生效：双击判定只在手势导航模式启用。
-- 全屏下仍触发：日志里没有「已挂钩 DisplayPolicy 构造器」说明该 ROM 的 DisplayPolicy 结构不同，请附日志；正常模式被误判为隐藏时同样看这两行状态日志。
+- 双击/长按无反应：确认系统里对应手势已按上面「使用前提」设置，且模块已重启生效。
+- 长按唤出的是小爱而不是 Google：日志里没有「已挂钩 ActivityManagerService 识屏请求」。
+- 触发失败时诊断信息写入 `/data/system/etagesture-debug.log`（仅失败时写入）。
 
 ## 构建
 
-要求 JDK 17 + Android SDK 36；libxposed API 102 的 jar 已放在 `app/libs/libxposed/`。
-
 ```text
-./gradlew :app:testDebugUnitTest :app:assembleDebug
+set JAVA_HOME=C:\Program Files\Java\jdk-17
+set ANDROID_HOME=D:\DSH\Tools\toolchains\android-sdk
+gradlew.bat :app:testDebugUnitTest :app:assembleDebug
 ```
 
-产物：`app/build/outputs/apk/debug/app-debug.apk`
-
-## 已知限制
-
-- 依赖 system_server 的手势监视器能收到手势条这一路输入；若某些 ROM 把它完全交给其它进程，模块不会生效（日志可区分）。
-- 首选会话路径要求 Eta 是默认数字助理；否则回退启动 Eta 的 ASSIST 桥接 Activity。
-- 长按手势条只接管「桌面 → 小爱 VoiceService」的识屏请求，不拦截普通助理请求。
-- Google/厂商 ROM 升级后若方法签名变化，需要按新版本适配。
+- libxposed API 102：`app/libs/libxposed/*.jar`
+- `module.prop`：minApi/targetApi 102、staticScope=true、exceptionMode=protective
+- 产物：`app/build/outputs/apk/debug/app-debug.apk`
